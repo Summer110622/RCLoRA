@@ -5,6 +5,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from transformers import PreTrainedModel
+from ._native import NativeReservoir
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,8 @@ class RCLoRAConfig:
     anchor_interval: int = 1
     max_kl: float | None = None
     seed: int = 0
+    fast_cpu: bool = True
+    native_library: str | Path | None = None
 
     def __post_init__(self):
         vals = (self.alpha, self.eta, self.kl_weight, self.forgetting,
@@ -36,24 +39,35 @@ class RCLoRAConfig:
 
 
 class _Reservoir:
-    def __init__(self, d, rank, seed, device):
+    def __init__(self, d, rank, seed, device, native_library=None):
         gen = torch.Generator().manual_seed(seed)
         self.win = torch.linalg.qr(torch.randn(d, rank // 2, generator=gen))[0].to(device)
         self.mix = torch.linalg.qr(torch.randn(rank, rank, generator=gen))[0].to(device)
         self.decay = torch.logspace(math.log10(.50), math.log10(.995), rank // 2, device=device)
         self.freq = torch.linspace(0, math.pi, rank // 2, device=device)
+        if native_library is not None and torch.device(device).type != "cpu":
+            raise ValueError("The C++ reservoir currently supports CPU only")
+        self.native = NativeReservoir(native_library, self.decay, self.freq) if native_library else None
+        self._fft_signature, self._kernel_fft = None, None
 
     def __call__(self, h, mask):
         steps = h.shape[1]
         nfft = 1 << (2 * steps - 2).bit_length()
-        t = torch.arange(steps, device=h.device, dtype=h.dtype)[:, None]
         u = (h @ self.win) * mask[..., None]
-        envelope = (1 - self.decay.square()).sqrt() * self.decay.pow(t)
-        angle = t * self.freq
-        kernels = torch.cat([envelope * angle.cos(), envelope * angle.sin()], dim=-1)
-        uf = torch.fft.rfft(u, n=nfft, dim=1).repeat(1, 1, 2)
-        kf = torch.fft.rfft(kernels, n=nfft, dim=0)
-        conv = torch.fft.irfft(uf * kf, n=nfft, dim=1)[:, :steps]
+        if self.native is not None:
+            return (self.native(u) @ self.mix).tanh()
+        signature = (steps, h.dtype)
+        if signature != self._fft_signature:
+            t = torch.arange(steps, device=h.device, dtype=h.dtype)[:, None]
+            envelope = (1 - self.decay.square()).sqrt() * self.decay.pow(t)
+            angle = t * self.freq
+            kernels = torch.cat([envelope * angle.cos(), envelope * angle.sin()], dim=-1)
+            self._kernel_fft = torch.fft.rfft(kernels, n=nfft, dim=0)
+            self._fft_signature = signature
+        uf = torch.fft.rfft(u, n=nfft, dim=1)
+        k_re, k_im = self._kernel_fft.chunk(2, dim=-1)
+        conv = torch.fft.irfft(torch.cat((uf * k_re, uf * k_im), dim=-1),
+                              n=nfft, dim=1)[:, :steps]
         return (conv @ self.mix).tanh()
 
 
@@ -96,12 +110,20 @@ class RCLoRA:
         self.head = head
         d, rank = head.in_features, self.cfg.rank
         self.device = head.weight.device
-        self.res = _Reservoir(d, rank, self.cfg.seed, self.device)
+        self.res = _Reservoir(d, rank, self.cfg.seed, self.device, self.cfg.native_library)
         self.a = torch.zeros(rank, d, device=self.device)
         self.p = torch.eye(rank, device=self.device) / self.cfg.ridge
         self._head_version = head.weight._version
         self._merged = False
         self._accepted = 0
+        self._fast = self.cfg.fast_cpu and self.device.type == "cpu" and head.weight.dtype == torch.float32
+        self._calibration_shortcut = None
+        self._calibration_candidate = self._fast and (
+            (type(model).__module__, type(model).__name__) in {
+                ("transformers.models.gpt2.modeling_gpt2", "GPT2LMHeadModel"),
+                ("transformers.models.llama.modeling_llama", "LlamaForCausalLM"),
+            }
+        )
 
     def _check(self):
         if self._merged:
@@ -113,7 +135,7 @@ class RCLoRA:
                 or self.head.weight._version != self._head_version):
             raise RuntimeError("Base LM head changed after adapter initialization")
 
-    def _batch(self, batch, shifted):
+    def _inputs(self, batch):
         ids = batch["input_ids"].to(self.device)
         if ids.ndim != 2 or not ids.numel() or ids.shape[1] < 1 or ids.dtype != torch.long:
             raise ValueError("input_ids must be non-empty int64 [B,T]")
@@ -121,7 +143,10 @@ class RCLoRA:
         if (mask.shape != ids.shape or ((mask != 0) & (mask != 1)).any()
                 or ((mask[:, 1:] > mask[:, :-1]).any())):
             raise ValueError("Use a matching binary, right-padded attention_mask")
-        mask = mask.bool()
+        return ids, mask.bool()
+
+    def _batch(self, batch, shifted):
+        ids, mask = self._inputs(batch)
         collected = []
 
         def capture(_module, args, output):
@@ -155,6 +180,26 @@ class RCLoRA:
         if ((y < 0) | (y >= self.head.out_features)).any():
             raise ValueError("Invalid target vocabulary ID")
         return features[:, :-1][valid], out.logits[:, :-1][valid].float(), y
+
+    def _calibration_batch(self, batch):
+        if not self._calibration_candidate or self._calibration_shortcut is False:
+            h, r, _ = self._batch(batch, shifted=False)
+            return h, r
+        ids, mask = self._inputs(batch)
+        backing = self.model.base_model(input_ids=ids, attention_mask=mask.long(),
+                                        use_cache=False, return_dict=True)
+        hidden = backing.last_hidden_state.float()
+        h = hidden[mask]
+        if self._calibration_shortcut is None:
+            ref_h, ref_r, _ = self._batch(batch, shifted=False)
+            self._calibration_shortcut = torch.equal(h, ref_h)
+            return ref_h, ref_r
+        return h, self.res(hidden, mask)[mask]
+
+    def _correction_logits(self, x, w):
+        if self._fast and 2 * x.shape[0] >= 3 * self.a.shape[0]:
+            return x @ ((self.cfg.alpha * self.a) @ w.T)
+        return (self.cfg.alpha * (x @ self.a)) @ w.T
 
     @torch.no_grad()
     def _kl(self, anchors, w, candidate=None):
@@ -203,7 +248,7 @@ class RCLoRA:
                     sl = slice(start, start + self.cfg.block_size)
                     x, b, y = r[sl], base[sl], labels[sl]
                     p_base = b.softmax(dim=-1)
-                    p = (b + (self.cfg.alpha * (x @ self.a)) @ w.T).softmax(dim=-1)
+                    p = (b + self._correction_logits(x, w)).softmax(dim=-1)
                     projected = w[y] / norm[y, None] - (
                         ((1 + self.cfg.kl_weight) * p - self.cfg.kl_weight * p_base) / norm
                     ) @ w
@@ -245,7 +290,7 @@ class RCLoRA:
         rr = torch.zeros((rank, rank), device=self.device)
         n = 0
         for batch in calibration:
-            h, r, _ = self._batch(batch, shifted=False)
+            h, r = self._calibration_batch(batch)
             gram.addmm_(h.T, h)
             cross.addmm_(h.T, r)
             rr.addmm_(r.T, r)
@@ -263,10 +308,14 @@ class RCLoRA:
         # H @ C @ A = H @ M; form W @ A.T @ C.T without dense M.
         original = self.head.weight.detach()
         candidate = torch.empty_like(original)
-        for start in range(0, len(original), 1024):
-            sl = slice(start, start + 1024)
+        rows = 8192 if self._fast else 1024
+        for start in range(0, len(original), rows):
+            sl = slice(start, start + rows)
             w = original[sl].float()
-            candidate[sl] = w + (w @ a.T) @ c.T
+            if self._fast:
+                candidate[sl].copy_(w).addmm_(w @ a.T, c.T)
+            else:
+                candidate[sl] = w + (w @ a.T) @ c.T
         if not torch.isfinite(candidate).all() or not math.isfinite(rel):
             raise FloatingPointError("Non-finite merged weights")
         kl = self._kl(anchors, None, candidate) if anchors else None

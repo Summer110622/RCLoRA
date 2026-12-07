@@ -9,7 +9,7 @@
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-54c6b2"></a>
 <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3475a8"></a>
 <a href="https://huggingface.co/docs/transformers"><img alt="Transformers compatible export" src="https://img.shields.io/badge/export-Transformers-f2b84b"></a>
-<a href="tests"><img alt="Seven offline tests passed" src="https://img.shields.io/badge/CPU_tests-7_passed-54c6b2"></a>
+<a href="tests"><img alt="Twelve CPU tests passed" src="https://img.shields.io/badge/CPU_tests-12_passed-54c6b2"></a>
 
 <p><a href="#install-from-source-or-a-local-wheel">Install</a> · <a href="#adapt-and-export">Quickstart</a> · <a href="#gpt-2-cpu-pilot">Benchmark</a> · <a href="#algorithm-and-limits">Limits</a></p>
 
@@ -132,3 +132,12 @@ python -m pytest -q
 
 The offline tests use tiny randomly initialized GPT-2 and Llama models.
 They validate install/merge behavior, not real-model quality or throughput.
+
+## Optional C++ CPU kernel
+
+See [Linux build and usage instructions](NATIVE_CPU.md) for the native linear-time
+reservoir and its FFT fallback. In a matched GPT-2 CPU rerun, the C++ reservoir
+processing was 1.42–1.85× faster than cached FFT; end-to-end adaptation plus
+merge was 9.28 s on v0.1.0, 8.04 s on the optimized PyTorch path, and 8.15 s
+with the C++ reservoir. See the [native measurements](benchmarks/gpt2/NATIVE_BENCHMARK.md).
+The native library is optional; the merged checkpoint does not depend on it.
