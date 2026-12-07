@@ -1,15 +1,32 @@
-# RCLoRA
+<div align="center">
 
-RCLoRA is an experimental gradient-free post-training tool for Transformers
-causal language models. It fits a small reservoir readout with block recursive
-least squares, then approximates the readout's effect with a static update to
-the language-model head. No new layers are used after the merge.
+<img alt="A dim waveform spreading into ripples over dark water" src="assets/rclora-ripples.jpg" width="100%">
+
+<h1>RCLoRA</h1>
+
+<p><strong>Adapt without backprop. Deploy without an adapter.</strong></p>
+
+<a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-54c6b2"></a>
+<a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3475a8"></a>
+<a href="https://huggingface.co/docs/transformers"><img alt="Transformers compatible export" src="https://img.shields.io/badge/export-Transformers-f2b84b"></a>
+<a href="tests"><img alt="Seven offline tests passed" src="https://img.shields.io/badge/CPU_tests-7_passed-54c6b2"></a>
+
+<p><a href="#install-from-source-or-a-local-wheel">Install</a> · <a href="#adapt-and-export">Quickstart</a> · <a href="#gpt-2-cpu-pilot">Benchmark</a> · <a href="#algorithm-and-limits">Limits</a></p>
+
+</div>
+
+RCLoRA is an experimental post-training method for causal language models. A
+fixed causal FFT extracts sequence features, block recursive least squares fits
+a readout, and ridge regression folds an approximation of that readout into the
+existing LM head. The merged checkpoint loads with standard Transformers.
+
+`reservoir-computing` · `gradient-free` · `model-adaptation` · `transformers` · `pytorch`
 
 ## Install from source or a local wheel
 
 ```bash
-python -m pip install .
-# Or: python -m pip install ./rclora-0.1.0-py3-none-any.whl
+python -m pip install git+https://github.com/Summer110622/RCLoRA.git
+# From a checkout: python -m pip install .
 ```
 
 This version is not published to PyPI. On GPU, first install the PyTorch build
@@ -72,12 +89,39 @@ want to start over.
   includes the readout scale. This is an **approximation** to the dynamic
   adapter: a static head cannot in general recover its history dependence.
   Reported relative hidden RMSE is on calibration, not held-out quality.
-- The saved model has no extra inference layers. No wall-clock speedup,
-  quality improvement or inference-equivalent training memory is claimed.
+- The saved model has no extra inference layers. The pilot below does not
+  establish a general speed, quality, or training-memory advantage.
   Adaptation uses FP32 working buffers, including an FP32 LM head and logits;
   calibration holds a hidden-width-squared Gram matrix. Large models can OOM.
 - Untied, unquantized, single-device models with ordinary linear head logits
   only. Quantized, sharded and tied checkpoints are intentionally rejected.
+
+## GPT-2 CPU pilot
+
+Pretrained GPT-2 Small, AMD EPYC 9V74, 7 CPU threads, FP32, rank 32,
+and exactly 1,512 training targets per run. Times are medians of 3 seeds.
+
+| Timing | Reference | RCLoRA |
+| :-- | --: | --: |
+| Adaptation only | 6.46 s (attention LoRA) | **5.89 s** |
+| Adaptation + RCLoRA merge | LoRA merge not timed | 9.99 s |
+| Generation incl. prefill | 19.85 tok/s (base GPT-2) | 20.73 tok/s (merged) |
+
+Adaptation was **1.10×** as fast in this matched-token comparison, but
+adding the merge took longer than LoRA adaptation alone. LoRA updates
+1,179,648 scalars; RCLoRA fits 24,576 readout coefficients. The held-out
+data do not show a matched-quality speedup. The small generation difference
+is a pilot result, not a general inference speedup claim.
+
+| Held-out NLL ↓ | Base | Attention LoRA | RCLoRA, dynamic | RCLoRA, merged |
+| :-- | --: | --: | --: | --: |
+| Austen (same domain) | 4.5392 | 4.4298 | 4.5258 | 4.5293 |
+| Dickens (out of domain) | 4.5994 | 4.6126 | 4.6059 | 4.6111 |
+
+Each holdout contains 756 targets. Adapted scores are means across 3 seeds.
+The merged checkpoint reloaded in standard Transformers with exact logits
+on the checked prompt and generated 8 tokens. See the
+[protocol, scripts, and raw results](benchmarks/gpt2/) to reproduce.
 
 ## Tests
 
