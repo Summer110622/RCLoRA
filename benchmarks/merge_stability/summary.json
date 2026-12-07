@@ -1,0 +1,117 @@
+[
+  {
+    "model": "GPT-2",
+    "paired_success": 20,
+    "total": 20,
+    "median_total_sec": {
+      "reference": 3.0368202129999986,
+      "v041": 3.077661615000011
+    },
+    "median_components_sec": {
+      "reference": {
+        "fit": 1.711832981499981,
+        "merge": 1.2877411640000673
+      },
+      "v041": {
+        "fit": 1.7382290305000083,
+        "merge": 1.388225119000026
+      }
+    },
+    "v041_faster_count": 5,
+    "rejects": {
+      "reference": [],
+      "v041": []
+    },
+    "baseline_nll": {
+      "austen": 4.562723159790039,
+      "dickens": 4.466774106025696
+    },
+    "paired_mean_nll": {
+      "reference": {
+        "austen": 4.55450154542923,
+        "dickens": 4.491810870170593
+      },
+      "v041": {
+        "austen": 4.55469873547554,
+        "dickens": 4.491640534996987
+      }
+    },
+    "max_paired_nll_diff": 0.001207590103149414,
+    "reload": {
+      "max_logit_error": 0.0,
+      "new_tokens": 8,
+      "merged_safetensors_bytes": 652163920,
+      "base_safetensors_bytes": 548105171
+    },
+    "seed4_kl": {
+      "reference": 0.022669880650937557,
+      "v041": 0.02241917047649622
+    }
+  },
+  {
+    "model": "SmolLM2-135M",
+    "paired_success": 18,
+    "total": 20,
+    "median_total_sec": {
+      "reference": 3.226004172499927,
+      "v041": 3.6568429574999755
+    },
+    "median_components_sec": {
+      "reference": {
+        "fit": 1.6894648954999525,
+        "merge": 1.5561677055000018
+      },
+      "v041": {
+        "fit": 1.7299308660000179,
+        "merge": 1.9620318150000458
+      }
+    },
+    "v041_faster_count": 1,
+    "rejects": {
+      "reference": [
+        {
+          "seed": 4,
+          "kl": 0.164162,
+          "untouched": true
+        },
+        {
+          "seed": 15,
+          "kl": 0.235588,
+          "untouched": true
+        }
+      ],
+      "v041": [
+        {
+          "seed": 15,
+          "kl": 0.234844,
+          "untouched": true
+        }
+      ]
+    },
+    "baseline_nll": {
+      "austen": 3.405832529067993,
+      "dickens": 3.230788469314575
+    },
+    "paired_mean_nll": {
+      "reference": {
+        "austen": 3.53872741262118,
+        "dickens": 3.3589595788054996
+      },
+      "v041": {
+        "austen": 3.5401021540164948,
+        "dickens": 3.3578871852821774
+      }
+    },
+    "max_paired_nll_diff": 0.012297868728637695,
+    "reload": {
+      "max_logit_error": 0.0,
+      "new_tokens": 8,
+      "merged_safetensors_bytes": 651336704,
+      "base_safetensors_bytes": 269060552
+    },
+    "seed4_kl": {
+      "reference": 0.164162,
+      "v041": 0.1576511487364769
+    }
+  }
+]

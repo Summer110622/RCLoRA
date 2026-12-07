@@ -9,7 +9,7 @@
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-54c6b2"></a>
 <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3475a8"></a>
 <a href="https://huggingface.co/docs/transformers"><img alt="Transformers compatible export" src="https://img.shields.io/badge/export-Transformers-f2b84b"></a>
-<a href="tests"><img alt="Eleven CPU tests passed" src="https://img.shields.io/badge/CPU_tests-11_passed-54c6b2"></a>
+<a href="tests"><img alt="Fifteen CPU tests passed" src="https://img.shields.io/badge/CPU_tests-15_passed-54c6b2"></a>
 
 <p><a href="#install-from-source-or-a-local-wheel">Install</a> · <a href="#adapt-and-export">Quickstart</a> · <a href="#gpt-2-cpu-pilot">Benchmark</a> · <a href="#algorithm-and-limits">Limits</a></p>
 
@@ -152,7 +152,7 @@ They validate install/merge behavior, not real-model quality or throughput.
 ## Grouped CPU forwards
 
 On an eligible FP32 CPU GPT-2 or Llama model, try
-`RCLoRAConfig(forward_batch=4)` to group consecutive input batches of equal
+`RCLoRAConfig(forward_batch=4)` to group consecutive training batches of equal
 sequence length. It reuses the backbone weights across more tokens per
 forward pass. The original readout update order and masks are preserved;
 batched floating-point operations may differ slightly from separate forwards.
@@ -163,4 +163,42 @@ The CPU fast path also reuses frozen anchor outputs during a single fit
 when their logit payload is at most 32 MiB. Drift checks still evaluate the
 current readout each time. No separate compiler or kernel is required.
 
-[Grouped GPT-2 benchmark](benchmarks/gpt2/GROUPED_BENCHMARK.md): 8.55 s → 6.54 s for adaptation plus merge (23.5% less time).
+Historical v0.4.0 [grouped GPT-2 benchmark](benchmarks/gpt2/GROUPED_BENCHMARK.md): 8.55 s → 6.54 s for adaptation plus merge (23.5% less time).
+
+Merge calibration keeps caller batches separate, even with grouped training.
+This preserves the calibration reduction order and avoids combining full-head
+forwards when the headless shortcut is unavailable. Individual input batches
+are not split or memory-capped. The anchor KL threshold is unchanged.
+
+### v0.4.1 calibration audit
+
+Paired CPU FP32 audit, both versions using `forward_batch=4`.
+
+| Model | Median fit + merge (v0.4.0 → v0.4.1) | Completed |
+|---|---:|---:|
+| GPT-2 Small | 3.04 s → 3.08 s | 20/20 → 20/20 |
+| SmolLM2-135M | 3.23 s → 3.66 s | 18/20 → 19/20 |
+
+Times include only successful pairs. SmolLM2 still showed worse held-out NLL
+than the unmodified model; the fix is for calibration stability, not quality.
+[Results and reproducibility](benchmarks/merge_stability/RESULTS.md).
+
+### Optional validation-loss gate
+
+Use separate labeled examples to reject a merge that increases mean
+next-token negative log-likelihood (NLL, in nats/token) by more than your
+tolerance. Omitted labels default to the input tokens; padding and labels
+set to `-100` are ignored. Keep final test data separate from validation.
+
+```python
+stats = adapter.merge(
+    calibration_batches, anchors=anchor_batches,
+    validation=validation_batches, max_nll_increase=0.0,
+)
+```
+
+The loss gate is opt-in and runs before the head is written. With an anchor
+threshold configured, both checks must pass. A rejected merge leaves the
+original head unchanged. Passing on validation cannot guarantee quality on
+other data. The benchmark above keeps the optional check off to isolate the
+calibration change.

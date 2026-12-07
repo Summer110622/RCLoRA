@@ -141,8 +141,7 @@ class RCLoRA:
             raise ValueError("Use a matching binary, right-padded attention_mask")
         return ids, mask.bool()
 
-    def _batch(self, batch, shifted, row_counts=None):
-        ids, mask = self._inputs(batch)
+    def _head_forward(self, ids, mask):
         collected = []
 
         def capture(_module, args, output):
@@ -163,10 +162,9 @@ class RCLoRA:
         raw_logits = collected[0][1]
         if not torch.equal(out.logits.to(raw_logits.dtype), raw_logits):
             raise ValueError("Models applying extra transformations to head logits are unsupported")
-        h = collected[0][0].float()
-        features = self.res(h, mask)
-        if not shifted:
-            return h[mask], features[mask], out.logits[mask].float()
+        return collected[0][0], out.logits
+
+    def _targets(self, batch, ids, mask):
         labels = batch.get("labels", ids).to(self.device)
         if labels.shape != ids.shape or labels.dtype != torch.long:
             raise ValueError("labels must match input_ids shape and int64 dtype")
@@ -175,13 +173,24 @@ class RCLoRA:
         y = y[valid]
         if ((y < 0) | (y >= self.head.out_features)).any():
             raise ValueError("Invalid target vocabulary ID")
-        outputs = features[:, :-1][valid], out.logits[:, :-1][valid].float(), y
+        return valid, y
+
+    def _batch(self, batch, shifted, row_counts=None):
+        ids, mask = self._inputs(batch)
+        h, logits = self._head_forward(ids, mask)
+        h = h.float()
+        features = self.res(h, mask)
+        if not shifted:
+            return h[mask], features[mask], logits[mask].float()
+        valid, y = self._targets(batch, ids, mask)
+        outputs = features[:, :-1][valid], logits[:, :-1][valid].float(), y
         if row_counts is None:
             return outputs
         counts = [int(rows.sum()) for rows in valid.split(row_counts)]
         return tuple(zip(*(part.split(counts) for part in outputs)))
 
-    def _groups(self, batches, *, labels, vocab):
+    def _fit_groups(self, batches):
+        vocab = self.head.out_features
         if not self._calibration_candidate or self.cfg.forward_batch == 1:
             for batch in batches:
                 yield batch, None
@@ -199,11 +208,10 @@ class RCLoRA:
         for batch in batches:
             ids, mask = self._inputs(batch)
             item = {"input_ids": ids, "attention_mask": mask}
-            if labels:
-                y = batch["labels"].to(self.device) if "labels" in batch else ids
-                if y.shape != ids.shape or y.dtype != torch.long:
-                    raise ValueError("labels must match input_ids shape and int64 dtype")
-                item["labels"] = y
+            y = batch["labels"].to(self.device) if "labels" in batch else ids
+            if y.shape != ids.shape or y.dtype != torch.long:
+                raise ValueError("labels must match input_ids shape and int64 dtype")
+            item["labels"] = y
             if group and (ids.shape[1] != width
                           or 4 * (tokens + ids.numel()) * vocab > 48 * 1024**2):
                 yield combine()
@@ -218,7 +226,7 @@ class RCLoRA:
             yield combine()
 
     def _fit_features(self, batches):
-        for batch, counts in self._groups(batches, labels=True, vocab=self.head.out_features):
+        for batch, counts in self._fit_groups(batches):
             if counts is None:
                 yield self._batch(batch, shifted=True)
             else:
@@ -323,9 +331,38 @@ class RCLoRA:
         return {"tokens": tokens, "updates": updates, "rollbacks": rollbacks,
                 "accepted_updates": self._accepted, "last_candidate_kl": last_kl}
 
+    def _validation_nll(self, validation, candidate):
+        base_sum = merged_sum = 0.0
+        n = 0
+        for batch in validation:
+            ids, mask = self._inputs(batch)
+            valid, targets = self._targets(batch, ids, mask)
+            if not targets.numel():
+                continue
+            h, base = self._head_forward(ids, mask)
+            merged = nn.functional.linear(h[:, :-1][valid], candidate, self.head.bias)
+            base = base[:, :-1][valid]
+            for logits in (base, merged):
+                if not torch.isfinite(logits).all():
+                    raise FloatingPointError("Non-finite validation logits")
+            base_sum += float(nn.functional.cross_entropy(
+                base.float(), targets, reduction="sum"))
+            merged_sum += float(nn.functional.cross_entropy(
+                merged.float(), targets, reduction="sum"))
+            n += targets.numel()
+        if not n:
+            raise ValueError("Validation set has no valid next-token labels")
+        return base_sum / n, merged_sum / n, n
+
     @torch.no_grad()
-    def merge(self, calibration, *, anchors=None):
-        """Fit a static head correction; return diagnostics, then discard this adapter."""
+    def merge(self, calibration, *, anchors=None, validation=None, max_nll_increase=None):
+        """Fit a static head, optionally requiring a separate labeled loss check."""
+        if (validation is None) != (max_nll_increase is None):
+            raise ValueError("Provide validation and max_nll_increase together")
+        if max_nll_increase is not None and (
+            not math.isfinite(max_nll_increase) or max_nll_increase < 0
+        ):
+            raise ValueError("max_nll_increase must be finite and >= 0")
         self._check()
         if not self._accepted:
             raise RuntimeError("No accepted training updates to merge")
@@ -337,7 +374,11 @@ class RCLoRA:
         cross = torch.zeros((d, rank), device=self.device)
         rr = torch.zeros((rank, rank), device=self.device)
         n = 0
-        for batch, _ in self._groups(calibration, labels=False, vocab=d):
+        # Keep the original reduction order for ridge calibration. Grouping
+        # changes round-off in the Gram system and can move the anchor KL
+        # across its threshold. It could also combine full-vocab forwards
+        # before the headless shortcut has been validated.
+        for batch in calibration:
             h, r = self._calibration_batch(batch)
             gram.addmm_(h.T, h)
             cross.addmm_(h.T, r)
@@ -370,10 +411,21 @@ class RCLoRA:
         if kl is not None and self.cfg.max_kl is not None:
             if not math.isfinite(kl) or kl > self.cfg.max_kl:
                 raise ValueError(f"Merged anchor KL {kl:.6g} exceeds {self.cfg.max_kl}")
+        metrics = {"calibration_tokens": n, "calibration_relative_hidden_rmse": rel,
+                   "merged_anchor_kl": kl}
+        if validation is not None:
+            base_nll, candidate_nll, count = self._validation_nll(validation, candidate)
+            increase = candidate_nll - base_nll
+            if not math.isfinite(increase):
+                raise FloatingPointError("Non-finite validation loss")
+            if increase > max_nll_increase:
+                raise ValueError(
+                    f"Merged validation NLL increase {increase:.6g} exceeds {max_nll_increase}")
+            metrics.update(validation_tokens=count, base_validation_nll=base_nll,
+                           merged_validation_nll=candidate_nll)
         self.head.weight.copy_(candidate)
         self._merged = True
-        return {"calibration_tokens": n, "calibration_relative_hidden_rmse": rel,
-                "merged_anchor_kl": kl}
+        return metrics
 
     def save_pretrained(self, directory: str | Path, *, tokenizer=None):
         if not self._merged:

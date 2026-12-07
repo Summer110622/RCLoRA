@@ -1,0 +1,33 @@
+[
+  {
+    "seed": 4,
+    "guarded": false,
+    "merge": {
+      "calibration_tokens": 512,
+      "calibration_relative_hidden_rmse": 0.007894941605627537,
+      "merged_anchor_kl": 0.1576511487364769
+    },
+    "status": "accepted"
+  },
+  {
+    "seed": 4,
+    "guarded": true,
+    "status": "rejected",
+    "detail": "Merged validation NLL increase 0.326378 exceeds 0.0",
+    "base_head_unchanged": true
+  },
+  {
+    "seed": 15,
+    "guarded": false,
+    "status": "rejected",
+    "detail": "Merged anchor KL 0.234844 exceeds 0.16",
+    "base_head_unchanged": true
+  },
+  {
+    "seed": 15,
+    "guarded": true,
+    "status": "rejected",
+    "detail": "Merged anchor KL 0.234844 exceeds 0.16",
+    "base_head_unchanged": true
+  }
+]

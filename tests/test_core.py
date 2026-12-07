@@ -156,3 +156,59 @@ def test_anchor_cache_reuses_frozen_forward_across_checks(monkeypatch):
     monkeypatch.setattr(m, "_batch", count)
     stats = m.fit([batch(1), batch(3)], anchors=[batch(2)])
     assert stats["updates"] > 1 and calls == 1
+
+
+@pytest.mark.parametrize("shortcut", [None, False])
+def test_merge_keeps_calibration_input_batches_separate(monkeypatch, shortcut):
+    m = RCLoRA(make_model(), RCLoRAConfig(rank=8, forward_batch=4))
+    m.fit([batch(1), batch(2)])
+    assert m._calibration_candidate
+    m._calibration_shortcut = shortcut
+    inputs = [batch(4), batch(5), batch(6)]
+    seen = []
+    real = m._calibration_batch
+
+    def observe(item):
+        seen.append(item)
+        return real(item)
+
+    monkeypatch.setattr(m, "_calibration_batch", observe)
+    report = m.merge(iter(inputs))
+    assert len(seen) == len(inputs)
+    assert all(actual is original for actual, original in zip(seen, inputs))
+    assert report["calibration_tokens"] == sum(b["input_ids"].numel() for b in inputs)
+
+
+def test_validation_guard_uses_next_token_masks_and_checks_before_write():
+    m = RCLoRA(make_model(), RCLoRAConfig(rank=8, eta=.3))
+    m.fit([batch(1)])
+    original = m.head.weight.detach().clone()
+    val = batch(8)
+    val["attention_mask"] = torch.ones_like(val["input_ids"])
+    val["attention_mask"][0, -2:] = 0
+    val["labels"] = val["input_ids"].clone()
+    val["labels"][1, 1:3] = -100
+    cal = [batch(2)]
+    with pytest.raises(ValueError, match="Provide validation"):
+        m.merge(cal, max_nll_increase=0.)
+    with pytest.raises(ValueError, match="Validation set has no valid"):
+        m.merge(cal, validation=[], max_nll_increase=0.)
+    assert torch.equal(m.head.weight, original)
+    result = m.merge(cal, validation=iter([val]), max_nll_increase=1.)
+    assert result["validation_tokens"] == 14
+    logits = m.model(input_ids=val["input_ids"], attention_mask=val["attention_mask"]).logits
+    labels = val["labels"][:, 1:].clone()
+    labels[val["attention_mask"][:, 1:] == 0] = -100
+    expected = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, 48), labels.reshape(-1))
+    assert result["merged_validation_nll"] == pytest.approx(float(expected.detach()), abs=1e-6)
+
+
+def test_validation_regression_does_not_touch_head(monkeypatch):
+    m = RCLoRA(make_model(), RCLoRAConfig(rank=8, eta=.3))
+    m.fit([batch(1)])
+    before = m.head.weight.detach().clone()
+    monkeypatch.setattr(m, "_validation_nll", lambda *_: (3.0, 3.25, 18))
+    with pytest.raises(ValueError, match="validation NLL increase 0.25 exceeds"):
+        m.merge([batch(2)], validation=[batch(3)], max_nll_increase=0.)
+    assert torch.equal(m.head.weight, before)
+    assert not m._merged

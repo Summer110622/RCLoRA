@@ -1,0 +1,42 @@
+[
+  {
+    "seed": 0,
+    "guarded": false,
+    "merge": {
+      "calibration_tokens": 512,
+      "calibration_relative_hidden_rmse": 0.003464549081400037,
+      "merged_anchor_kl": 0.022142772562801838
+    },
+    "status": "accepted"
+  },
+  {
+    "seed": 0,
+    "guarded": true,
+    "status": "rejected",
+    "detail": "Merged validation NLL increase 0.0207524 exceeds 0.0",
+    "base_head_unchanged": true
+  },
+  {
+    "seed": 4,
+    "guarded": false,
+    "merge": {
+      "calibration_tokens": 512,
+      "calibration_relative_hidden_rmse": 0.0035038047935813665,
+      "merged_anchor_kl": 0.02241917047649622
+    },
+    "status": "accepted"
+  },
+  {
+    "seed": 4,
+    "guarded": true,
+    "merge": {
+      "calibration_tokens": 512,
+      "calibration_relative_hidden_rmse": 0.0035038047935813665,
+      "merged_anchor_kl": 0.02241917047649622,
+      "validation_tokens": 504,
+      "base_validation_nll": 4.571925450885106,
+      "merged_validation_nll": 4.563208716256278
+    },
+    "status": "accepted"
+  }
+]
