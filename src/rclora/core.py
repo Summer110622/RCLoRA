@@ -21,8 +21,11 @@ class RCLoRAConfig:
     max_kl: float | None = None
     seed: int = 0
     fast_cpu: bool = True
+    forward_batch: int = 1
 
     def __post_init__(self):
+        if not isinstance(self.forward_batch, int) or isinstance(self.forward_batch, bool):
+            raise ValueError("forward_batch must be a positive integer")
         vals = (self.alpha, self.eta, self.kl_weight, self.forgetting,
                 self.ridge, self.merge_ridge)
         if not all(math.isfinite(v) for v in vals):
@@ -30,7 +33,7 @@ class RCLoRAConfig:
         if (self.rank < 2 or self.rank % 2 or self.alpha <= 0 or self.eta <= 0
                 or self.kl_weight < 0 or not 0 < self.forgetting <= 1
                 or min(self.ridge, self.merge_ridge) <= 0
-                or min(self.block_size, self.anchor_interval) < 1):
+                or min(self.block_size, self.anchor_interval, self.forward_batch) < 1):
             raise ValueError("Invalid RCLoRA configuration")
         if self.max_kl is not None and (not math.isfinite(self.max_kl) or self.max_kl < 0):
             raise ValueError("max_kl must be finite and >= 0")
@@ -138,7 +141,7 @@ class RCLoRA:
             raise ValueError("Use a matching binary, right-padded attention_mask")
         return ids, mask.bool()
 
-    def _batch(self, batch, shifted):
+    def _batch(self, batch, shifted, row_counts=None):
         ids, mask = self._inputs(batch)
         collected = []
 
@@ -172,7 +175,54 @@ class RCLoRA:
         y = y[valid]
         if ((y < 0) | (y >= self.head.out_features)).any():
             raise ValueError("Invalid target vocabulary ID")
-        return features[:, :-1][valid], out.logits[:, :-1][valid].float(), y
+        outputs = features[:, :-1][valid], out.logits[:, :-1][valid].float(), y
+        if row_counts is None:
+            return outputs
+        counts = [int(rows.sum()) for rows in valid.split(row_counts)]
+        return tuple(zip(*(part.split(counts) for part in outputs)))
+
+    def _groups(self, batches, *, labels, vocab):
+        if not self._calibration_candidate or self.cfg.forward_batch == 1:
+            for batch in batches:
+                yield batch, None
+            return
+        # Limit estimated FP32 logits per group to 48 MiB; individual
+        # caller-provided batches keep their original behavior.
+        group, width, tokens = [], None, 0
+
+        def combine():
+            if len(group) == 1:
+                return group[0], None
+            counts = [item["input_ids"].shape[0] for item in group]
+            return {k: torch.cat([item[k] for item in group]) for k in group[0]}, counts
+
+        for batch in batches:
+            ids, mask = self._inputs(batch)
+            item = {"input_ids": ids, "attention_mask": mask}
+            if labels:
+                y = batch["labels"].to(self.device) if "labels" in batch else ids
+                if y.shape != ids.shape or y.dtype != torch.long:
+                    raise ValueError("labels must match input_ids shape and int64 dtype")
+                item["labels"] = y
+            if group and (ids.shape[1] != width
+                          or 4 * (tokens + ids.numel()) * vocab > 48 * 1024**2):
+                yield combine()
+                group, tokens = [], 0
+            group.append(item)
+            width = ids.shape[1]
+            tokens += ids.numel()
+            if len(group) >= self.cfg.forward_batch:
+                yield combine()
+                group, tokens = [], 0
+        if group:
+            yield combine()
+
+    def _fit_features(self, batches):
+        for batch, counts in self._groups(batches, labels=True, vocab=self.head.out_features):
+            if counts is None:
+                yield self._batch(batch, shifted=True)
+            else:
+                yield from self._batch(batch, shifted=True, row_counts=counts)
 
     def _calibration_batch(self, batch):
         if not self._calibration_candidate or self._calibration_shortcut is False:
@@ -195,10 +245,10 @@ class RCLoRA:
         return (self.cfg.alpha * (x @ self.a)) @ w.T
 
     @torch.no_grad()
-    def _kl(self, anchors, w, candidate=None):
+    def _kl(self, anchors, w, candidate=None, *, cached=None):
         total, n = 0.0, 0
-        for batch in anchors:
-            h, r, base = self._batch(batch, shifted=False)
+        records = cached if cached is not None else (self._batch(batch, shifted=False) for batch in anchors)
+        for h, r, base in records:
             if candidate is None:
                 after = base + (self.cfg.alpha * (r @ self.a)) @ w.T
             else:
@@ -222,11 +272,17 @@ class RCLoRA:
         snapshot = self.a, self.p, self._accepted
         updates, tokens, rollbacks, pending = 0, 0, 0, 0
         last_kl = None
+        cache = None
+        cache_anchors = self.cfg.max_kl is not None and self._fast and 4 * self.head.out_features * sum(
+            batch["input_ids"].numel() for batch in anchors
+        ) <= 32 * 1024**2
 
         def checkpoint():
-            nonlocal snapshot, pending, rollbacks, last_kl
+            nonlocal snapshot, pending, rollbacks, last_kl, cache
             if self.cfg.max_kl is not None:
-                last_kl = self._kl(anchors, w)
+                if cache is None and cache_anchors:
+                    cache = tuple(self._batch(b, shifted=False) for b in anchors)
+                last_kl = self._kl(anchors, w, cached=cache)
                 if not math.isfinite(last_kl) or last_kl > self.cfg.max_kl:
                     self.a, self.p, self._accepted = snapshot
                     rollbacks += 1
@@ -235,8 +291,7 @@ class RCLoRA:
             pending = 0
 
         try:
-            for batch in batches:
-                r, base, labels = self._batch(batch, shifted=True)
+            for r, base, labels in self._fit_features(batches):
                 for start in range(0, len(labels), self.cfg.block_size):
                     sl = slice(start, start + self.cfg.block_size)
                     x, b, y = r[sl], base[sl], labels[sl]
@@ -282,7 +337,7 @@ class RCLoRA:
         cross = torch.zeros((d, rank), device=self.device)
         rr = torch.zeros((rank, rank), device=self.device)
         n = 0
-        for batch in calibration:
+        for batch, _ in self._groups(calibration, labels=False, vocab=d):
             h, r = self._calibration_batch(batch)
             gram.addmm_(h.T, h)
             cross.addmm_(h.T, r)

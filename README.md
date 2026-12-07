@@ -9,7 +9,7 @@
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-54c6b2"></a>
 <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3475a8"></a>
 <a href="https://huggingface.co/docs/transformers"><img alt="Transformers compatible export" src="https://img.shields.io/badge/export-Transformers-f2b84b"></a>
-<a href="tests"><img alt="Nine CPU tests passed" src="https://img.shields.io/badge/CPU_tests-9_passed-54c6b2"></a>
+<a href="tests"><img alt="Eleven CPU tests passed" src="https://img.shields.io/badge/CPU_tests-11_passed-54c6b2"></a>
 
 <p><a href="#install-from-source-or-a-local-wheel">Install</a> · <a href="#adapt-and-export">Quickstart</a> · <a href="#gpt-2-cpu-pilot">Benchmark</a> · <a href="#algorithm-and-limits">Limits</a></p>
 
@@ -148,3 +148,19 @@ python -m pytest -q
 
 The offline tests use tiny randomly initialized GPT-2 and Llama models.
 They validate install/merge behavior, not real-model quality or throughput.
+
+## Grouped CPU forwards
+
+On an eligible FP32 CPU GPT-2 or Llama model, try
+`RCLoRAConfig(forward_batch=4)` to group consecutive input batches of equal
+sequence length. It reuses the backbone weights across more tokens per
+forward pass. The original readout update order and masks are preserved;
+batched floating-point operations may differ slightly from separate forwards.
+
+Grouping is opt-in (the default is `forward_batch=1`). It's capped at
+48 MiB of estimated FP32 logits per grouped forward, not total process RAM.
+The CPU fast path also reuses frozen anchor outputs during a single fit
+when their logit payload is at most 32 MiB. Drift checks still evaluate the
+current readout each time. No separate compiler or kernel is required.
+
+[Grouped GPT-2 benchmark](benchmarks/gpt2/GROUPED_BENCHMARK.md): 8.55 s → 6.54 s for adaptation plus merge (23.5% less time).

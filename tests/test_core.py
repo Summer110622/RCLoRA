@@ -121,3 +121,38 @@ def test_fast_calibration_matches_standard(kind):
         adapter.merge([batch(4), batch(5)])
     assert fast._calibration_shortcut is True
     torch.testing.assert_close(slow.head.weight, fast.head.weight, atol=1e-7, rtol=1e-6)
+
+
+def test_forward_groups_preserve_padding_update_boundaries_and_drift():
+    train = [batch(9), batch(10), batch(11), batch(12)]
+    train[1]["attention_mask"] = torch.ones_like(train[1]["input_ids"])
+    train[1]["attention_mask"][:, -2:] = 0
+    train[2]["labels"] = train[2]["input_ids"].clone()
+    train[2]["labels"][0, 1:4] = -100
+    train[3]["input_ids"] = train[3]["input_ids"][:, :7]
+    anchors = [batch(7), batch(8)]
+    m1 = RCLoRA(make_model(), RCLoRAConfig(rank=8, block_size=5, max_kl=.16))
+    m2 = RCLoRA(make_model(), RCLoRAConfig(rank=8, block_size=5, max_kl=.16, forward_batch=4))
+    fs = [m.fit(train, anchors=anchors) for m in (m1, m2)]
+    for k in ("tokens", "updates", "rollbacks", "accepted_updates"):
+        assert fs[0][k] == fs[1][k]
+    torch.testing.assert_close(m1.a, m2.a, atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(m1.p, m2.p, atol=1e-5, rtol=1e-5)
+    for m in (m1, m2):
+        m.merge(train, anchors=anchors)
+    torch.testing.assert_close(m1.head.weight, m2.head.weight, atol=4e-6, rtol=1e-5)
+
+
+def test_anchor_cache_reuses_frozen_forward_across_checks(monkeypatch):
+    m = RCLoRA(make_model(), RCLoRAConfig(rank=8, block_size=5, max_kl=.16))
+    calls = 0
+    real = m._batch
+
+    def count(batch, shifted, **kw):
+        nonlocal calls
+        calls += not shifted
+        return real(batch, shifted, **kw)
+
+    monkeypatch.setattr(m, "_batch", count)
+    stats = m.fit([batch(1), batch(3)], anchors=[batch(2)])
+    assert stats["updates"] > 1 and calls == 1
