@@ -99,7 +99,9 @@ want to start over.
 ## GPT-2 CPU pilot
 
 Pretrained GPT-2 Small, AMD EPYC 9V74, 7 CPU threads, FP32, rank 32,
-and exactly 1,512 training targets per run. Times are medians of 3 seeds.
+and exactly 1,512 training targets per run. Adaptation times are medians of 3 seeds.
+
+### v0.1.0 vs attention LoRA
 
 | Timing | Reference | RCLoRA |
 | :-- | --: | --: |
@@ -123,6 +125,30 @@ The merged checkpoint reloaded in standard Transformers with exact logits
 on the checked prompt and generated 8 tokens. See the
 [protocol, scripts, and raw results](benchmarks/gpt2/) to reproduce.
 
+### v0.2.0 CPU optimization
+
+Matched rerun with the same model, data, and seeds. Model loading and export are excluded.
+
+| Backend | Adaptation | Merge | End-to-end |
+| :-- | --: | --: | --: |
+| v0.1.0 reference | 5.567 s | 3.790 s | 9.276 s |
+| v0.2.0 optimized PyTorch | 5.292 s | 2.744 s | 8.035 s |
+| v0.2.0 optimized PyTorch + C++ kernel | 5.412 s | 2.740 s | 8.152 s |
+
+End-to-end times are medians of the three per-run totals. The largest paired change in merged Austen NLL with C++ versus v0.1.0 was **0.0000058**.
+
+### C++ vs FFT reservoir processing
+
+| Sequence tokens | Cached FFT | C++ recurrence | Speedup | Max feature difference |
+| --: | --: | --: | --: | --: |
+| 64 | 361.7 μs | 254.3 μs | 1.42× | 8.9e-07 |
+| 512 | 669.5 μs | 438.0 μs | 1.53× | 9.1e-06 |
+| 4096 | 2983.4 μs | 1610.5 μs | 1.85× | 1.5e-05 |
+
+Batch 1, width 768, rank 32. Median of 71 timed repetitions after warmup. Timings include input projection and mixing, not the full model. **C++ sped up reservoir processing, but optimized PyTorch was fastest end-to-end in this rerun.** The merged model uses neither reservoir at inference.
+
+[Native benchmark protocol and rerun instructions](benchmarks/gpt2/NATIVE_BENCHMARK.md) · [Raw timings](benchmarks/gpt2/native-speed.json)
+
 ## Tests
 
 ```bash
@@ -136,8 +162,5 @@ They validate install/merge behavior, not real-model quality or throughput.
 ## Optional C++ CPU kernel
 
 See [Linux build and usage instructions](NATIVE_CPU.md) for the native linear-time
-reservoir and its FFT fallback. In a matched GPT-2 CPU rerun, the C++ reservoir
-processing was 1.42–1.85× faster than cached FFT; end-to-end adaptation plus
-merge was 9.28 s on v0.1.0, 8.04 s on the optimized PyTorch path, and 8.15 s
-with the C++ reservoir. See the [native measurements](benchmarks/gpt2/NATIVE_BENCHMARK.md).
-The native library is optional; the merged checkpoint does not depend on it.
+reservoir and its FFT fallback. The native library is optional; the merged
+checkpoint does not depend on it.
