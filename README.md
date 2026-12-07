@@ -9,7 +9,7 @@
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-54c6b2"></a>
 <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3475a8"></a>
 <a href="https://huggingface.co/docs/transformers"><img alt="Transformers compatible export" src="https://img.shields.io/badge/export-Transformers-f2b84b"></a>
-<a href="tests"><img alt="Twelve CPU tests passed" src="https://img.shields.io/badge/CPU_tests-12_passed-54c6b2"></a>
+<a href="tests"><img alt="Nine CPU tests passed" src="https://img.shields.io/badge/CPU_tests-9_passed-54c6b2"></a>
 
 <p><a href="#install-from-source-or-a-local-wheel">Install</a> · <a href="#adapt-and-export">Quickstart</a> · <a href="#gpt-2-cpu-pilot">Benchmark</a> · <a href="#algorithm-and-limits">Limits</a></p>
 
@@ -29,8 +29,9 @@ python -m pip install git+https://github.com/Summer110622/RCLoRA.git
 # From a checkout: python -m pip install .
 ```
 
-This version is not published to PyPI. On GPU, first install the PyTorch build
-appropriate for your CUDA environment.
+This version is not published to PyPI. RCLoRA uses only PyTorch for its kernels
+and needs no separate compiler or shared-library build. On GPU, first install
+the PyTorch build appropriate for your CUDA environment.
 
 ## Adapt and export
 
@@ -125,29 +126,18 @@ The merged checkpoint reloaded in standard Transformers with exact logits
 on the checked prompt and generated 8 tokens. See the
 [protocol, scripts, and raw results](benchmarks/gpt2/) to reproduce.
 
-### v0.2.0 CPU optimization
+### Optimized PyTorch CPU path
 
 Matched rerun with the same model, data, and seeds. Model loading and export are excluded.
 
 | Backend | Adaptation | Merge | End-to-end |
 | :-- | --: | --: | --: |
 | v0.1.0 reference | 5.567 s | 3.790 s | 9.276 s |
-| v0.2.0 optimized PyTorch | 5.292 s | 2.744 s | 8.035 s |
-| v0.2.0 optimized PyTorch + C++ kernel | 5.412 s | 2.740 s | 8.152 s |
+| Optimized PyTorch (introduced in v0.2.0, retained in v0.3.0) | 5.292 s | 2.744 s | **8.035 s** |
 
-End-to-end times are medians of the three per-run totals. The largest paired change in merged Austen NLL with C++ versus v0.1.0 was **0.0000058**.
-
-### C++ vs FFT reservoir processing
-
-| Sequence tokens | Cached FFT | C++ recurrence | Speedup | Max feature difference |
-| --: | --: | --: | --: | --: |
-| 64 | 361.7 μs | 254.3 μs | 1.42× | 8.9e-07 |
-| 512 | 669.5 μs | 438.0 μs | 1.53× | 9.1e-06 |
-| 4096 | 2983.4 μs | 1610.5 μs | 1.85× | 1.5e-05 |
-
-Batch 1, width 768, rank 32. Median of 71 timed repetitions after warmup. Timings include input projection and mixing, not the full model. **C++ sped up reservoir processing, but optimized PyTorch was fastest end-to-end in this rerun.** The merged model uses neither reservoir at inference.
-
-[Native benchmark protocol and rerun instructions](benchmarks/gpt2/NATIVE_BENCHMARK.md) · [Raw timings](benchmarks/gpt2/native-speed.json)
+End-to-end times are medians of three per-run totals. The optimized path caches
+FFT kernels and skips the vocabulary projection during calibration on eligible
+FP32 CPU GPT-2/Llama models. [Protocol and raw timings](benchmarks/gpt2/TORCH_BENCHMARK.md).
 
 ## Tests
 
@@ -158,9 +148,3 @@ python -m pytest -q
 
 The offline tests use tiny randomly initialized GPT-2 and Llama models.
 They validate install/merge behavior, not real-model quality or throughput.
-
-## Optional C++ CPU kernel
-
-See [Linux build and usage instructions](NATIVE_CPU.md) for the native linear-time
-reservoir and its FFT fallback. The native library is optional; the merged
-checkpoint does not depend on it.

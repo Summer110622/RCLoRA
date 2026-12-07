@@ -112,36 +112,6 @@ def test_tied_and_left_padding_rejected():
         m.fit([data])
 
 
-@pytest.mark.parametrize("steps", [1, 64, 1024])
-def test_cpp_rc_matches_fft(steps, tmp_path):
-    import shutil
-    import subprocess
-    import sys
-    if not sys.platform.startswith("linux") or not shutil.which("c++"):
-        pytest.skip("optional Linux C++ compiler unavailable")
-    output = tmp_path / "librc.so"
-    subprocess.run([sys.executable, "-m", "rclora.build_native",
-                    "--output", str(output)], check=True)
-    base = _Reservoir(16, 32, 5, "cpu")
-    native = _Reservoir(16, 32, 5, "cpu", output)
-    h = torch.randn(3, steps, 16, generator=torch.Generator().manual_seed(918))
-    m = torch.arange(steps)[None] < torch.tensor([steps, max(1, steps//2), 1])[:, None]
-    a, b = base(h, m), native(h, m)
-    # The FFT forms angles as t*phase in FP32; exact bit equality is not expected.
-    torch.testing.assert_close(a, b, atol=3e-5, rtol=1e-5)
-    u = ((h @ base.win) * m[..., None]).double()
-    rate = base.decay.double()
-    pole = torch.polar(rate, base.freq.double())
-    state = torch.zeros(3, 16, dtype=torch.complex128)
-    seq = []
-    for frame in u.unbind(1):
-        state = pole * state + (1 - rate.square()).sqrt() * frame
-        seq.append(torch.cat((state.real, state.imag), -1))
-    oracle = (torch.stack(seq, 1) @ base.mix.double()).tanh().float()
-    torch.testing.assert_close(oracle, b, atol=2e-5, rtol=1e-5)
-    torch.testing.assert_close(b[:, :1], native(h[:, :1], m[:, :1]))
-
-
 @pytest.mark.parametrize("kind", ["gpt2", "llama"])
 def test_fast_calibration_matches_standard(kind):
     slow = RCLoRA(make_model(kind), RCLoRAConfig(rank=8, fast_cpu=False))

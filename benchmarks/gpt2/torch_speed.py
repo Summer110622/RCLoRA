@@ -1,8 +1,7 @@
-"""Compare published 0.1.0, optimized PyTorch and native RC on one host."""
+"""Compare published 0.1.0 and optimized PyTorch on one CPU host."""
 import argparse
 import importlib.util
 import json
-import statistics
 import sys
 import time
 from pathlib import Path
@@ -10,7 +9,6 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from rclora import RCLoRA, RCLoRAConfig
-from rclora.core import _Reservoir
 from verify_gpt2 import book, blocks, measure
 
 
@@ -27,28 +25,6 @@ def run(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(17)
     old = original_core(args.original_core)
-    path = Path(args.native).resolve()
-    fft = _Reservoir(768, 32, 0, "cpu")
-    native = _Reservoir(768, 32, 0, "cpu", path)
-    kernels = []
-    for t in (64, 512, 4096):
-        h = torch.randn(1, t, 768)
-        mask = torch.ones(1, t, dtype=torch.bool)
-        u = h @ fft.win
-        a = fft(h, mask)
-        b = native(h, mask)
-        fastest = []
-        for fn in (lambda: fft(h, mask), lambda: native(h, mask)):
-            for _ in range(10):
-                fn()
-            runs = []
-            for _ in range(71):
-                start = time.perf_counter_ns()
-                fn()
-                runs.append(time.perf_counter_ns() - start)
-            fastest.append(statistics.median(runs) / 1e3)
-        kernels.append({"tokens": t, "fft_us": fastest[0], "cpp_us": fastest[1],
-                        "max_feature_diff": float((a-b).abs().max())})
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     m = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True).eval()
     m.config.tie_word_embeddings = False
@@ -61,16 +37,16 @@ def run(args):
     anchors = blocks(d, 10000, 2)
     eval_set = blocks(a, 35000, 12)
     m(**train[0], use_cache=False)
-    out = {"kernel": kernels, "threads": args.threads, "runs": []}
-    cases = ("published", "torch-fast", "cpp-fast")
+    out = {"threads": args.threads, "runs": []}
+    cases = ("published", "torch-fast")
     for seed in args.seeds:
-        for name in (cases[seed % 3:] + cases[:seed % 3]):
+        for name in (cases[seed % 2:] + cases[:seed % 2]):
             m.lm_head.weight.copy_(original)
             kw = dict(rank=32, eta=.3, ridge=.1, max_kl=.16, anchor_interval=8, seed=seed)
             if name == "published":
                 adapter = old.RCLoRA(m, old.RCLoRAConfig(**kw))
             else:
-                adapter = RCLoRA(m, RCLoRAConfig(**kw, native_library=path if name=="cpp-fast" else None))
+                adapter = RCLoRA(m, RCLoRAConfig(**kw))
             start = time.perf_counter()
             fit = adapter.fit(train, anchors=anchors)
             mid = time.perf_counter()
@@ -89,8 +65,7 @@ if __name__ == "__main__":
     p.add_argument("--model", required=True)
     p.add_argument("--data", required=True)
     p.add_argument("--original-core", required=True)
-    p.add_argument("--native", required=True)
     p.add_argument("--seeds", nargs="+", type=int, default=[0,1,2])
     p.add_argument("--threads", type=int, default=7)
-    p.add_argument("--output", default="native-speed.json")
+    p.add_argument("--output", default="torch-speed.json")
     run(p.parse_args())

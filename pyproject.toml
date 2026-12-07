@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rclora"
-version = "0.2.0"
+version = "0.3.0"
 description = "Gradient-free reservoir adaptation and head merging for Transformers causal LMs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,3 @@ Repository = "https://github.com/Summer110622/RCLoRA"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-rclora = ["native/*.cpp"]

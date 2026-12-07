@@ -5,7 +5,6 @@ from pathlib import Path
 import torch
 from torch import nn
 from transformers import PreTrainedModel
-from ._native import NativeReservoir
 
 
 @dataclass(frozen=True)
@@ -22,7 +21,6 @@ class RCLoRAConfig:
     max_kl: float | None = None
     seed: int = 0
     fast_cpu: bool = True
-    native_library: str | Path | None = None
 
     def __post_init__(self):
         vals = (self.alpha, self.eta, self.kl_weight, self.forgetting,
@@ -39,23 +37,18 @@ class RCLoRAConfig:
 
 
 class _Reservoir:
-    def __init__(self, d, rank, seed, device, native_library=None):
+    def __init__(self, d, rank, seed, device):
         gen = torch.Generator().manual_seed(seed)
         self.win = torch.linalg.qr(torch.randn(d, rank // 2, generator=gen))[0].to(device)
         self.mix = torch.linalg.qr(torch.randn(rank, rank, generator=gen))[0].to(device)
         self.decay = torch.logspace(math.log10(.50), math.log10(.995), rank // 2, device=device)
         self.freq = torch.linspace(0, math.pi, rank // 2, device=device)
-        if native_library is not None and torch.device(device).type != "cpu":
-            raise ValueError("The C++ reservoir currently supports CPU only")
-        self.native = NativeReservoir(native_library, self.decay, self.freq) if native_library else None
         self._fft_signature, self._kernel_fft = None, None
 
     def __call__(self, h, mask):
         steps = h.shape[1]
         nfft = 1 << (2 * steps - 2).bit_length()
         u = (h @ self.win) * mask[..., None]
-        if self.native is not None:
-            return (self.native(u) @ self.mix).tanh()
         signature = (steps, h.dtype)
         if signature != self._fft_signature:
             t = torch.arange(steps, device=h.device, dtype=h.dtype)[:, None]
@@ -110,7 +103,7 @@ class RCLoRA:
         self.head = head
         d, rank = head.in_features, self.cfg.rank
         self.device = head.weight.device
-        self.res = _Reservoir(d, rank, self.cfg.seed, self.device, self.cfg.native_library)
+        self.res = _Reservoir(d, rank, self.cfg.seed, self.device)
         self.a = torch.zeros(rank, d, device=self.device)
         self.p = torch.eye(rank, device=self.device) / self.cfg.ridge
         self._head_version = head.weight._version
